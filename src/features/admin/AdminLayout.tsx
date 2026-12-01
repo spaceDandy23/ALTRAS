@@ -28,6 +28,7 @@ export function AdminLayout() {
           <NavLink to="/admin/lessons">Lesson Management</NavLink>
           <NavLink to="/admin/math-word-list">Math Word List</NavLink>
           <NavLink to="/admin/content">Content Management</NavLink>
+          <NavLink to="/admin/backups">Backup & Restore</NavLink>
         </nav>
         <div className="admin-sidebar__account">
           <span>{user?.displayName ?? 'Administrator'}</span>
@@ -52,6 +53,7 @@ export function AdminLayout() {
             <NavLink to="/admin/content" onClick={closeMobileMenu}>
               Content Management
             </NavLink>
+            <NavLink to="/admin/backups" onClick={closeMobileMenu}>Backup & Restore</NavLink>
           </nav>
           <div className="admin-mobile-nav__account">
             <span>{user?.displayName ?? 'Administrator'}</span>

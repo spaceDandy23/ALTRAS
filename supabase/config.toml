@@ -390,6 +390,10 @@ verify_jwt = false
 [functions.public-content-image]
 verify_jwt = false
 
+[functions.admin-backups]
+# The handler verifies Auth identity and live administrator membership.
+verify_jwt = false
+
 # [edge_runtime.secrets]
 # secret_key = "env(SECRET_VALUE)"
 
