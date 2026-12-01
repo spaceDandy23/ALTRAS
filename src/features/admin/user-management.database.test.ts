@@ -32,9 +32,16 @@ async function addUser(id: string, email: string, metadata: Record<string, strin
 
 beforeAll(async () => {
   pg = new PGlite();
-  await pg.exec(`create role anon; create role authenticated; create role service_role; create schema auth;
+  await pg.exec(`create role anon; create role authenticated; create role service_role; create schema auth; create schema storage;
     create table auth.users(id uuid primary key,email text,encrypted_password text,raw_user_meta_data jsonb default '{}',
       created_at timestamptz not null default now(),last_sign_in_at timestamptz,banned_until timestamptz);
+    create table storage.buckets(id text primary key,name text not null,public boolean not null default false,
+      file_size_limit bigint,allowed_mime_types text[]);
+    create table storage.objects(bucket_id text not null,name text not null);
+    alter table storage.objects enable row level security;
+    create function storage.foldername(p_name text) returns text[] language sql immutable as $$
+      select string_to_array(p_name,'/');
+    $$;
     create function auth.uid() returns uuid language sql stable as $$ select nullif(current_setting('request.jwt.claim.sub',true),'')::uuid; $$;
     grant usage on schema public,auth to authenticated,anon; grant execute on function auth.uid() to authenticated,anon;`);
   for (const file of readdirSync(resolve('supabase/migrations'))

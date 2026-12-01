@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 const migration = readFileSync(
   resolve('supabase/migrations/202609080003_support_manual_auth_user_provisioning.sql'),
   'utf8',
-);
+).replace(/\r\n/g, '\n');
 
 describe('manual Auth user provisioning migration', () => {
   it('preserves strict explicit ALTRAS metadata validation and profile/settings creation', () => {

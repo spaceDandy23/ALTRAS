@@ -1,150 +1,60 @@
-# Backup & Restore operations
+# Application backup operations
 
-## What is implemented
+This is a direct encrypted application-data download and validation-preview flow. It does not use the previous worker, external archive project, native database dump, or Auth export. Restore is deliberately disabled in the admin UI; upload currently validates only and never writes application records or Storage files. The first rollout is additive: legacy backup UI/worker RPC permissions and existing records remain available for mixed-version compatibility.
 
-`/admin/backups` is restricted by the existing AdminRoute and server-side admin
-checks. It shows the latest 50 jobs, worker readiness, errors, encrypted downloads,
-and restore requests. Refreshes run every 30 seconds only while visible and online.
-Duplicate requests and worker claims are serialized in PostgreSQL. Work abandoned
-for two minutes is preserved and reported as failed when a worker next claims work.
+## Pending deployment setup
 
-The trusted Node worker runs on an operator-controlled computer or server; no
-particular hosting vendor is required. It captures a native PostgreSQL custom dump,
-roles without database-login passwords, Storage file bytes and bucket inventory,
-the committed app/Edge source, and a non-secret configuration inventory. Each file
-has a SHA-256 checksum. Archives use AES-256-GCM with a random IV, are verified
-locally, uploaded to a separate private archive project, downloaded again, and
-hash-checked before a job is marked completed/full. A Storage failure never produces
-a completed backup. Database credentials and encryption keys never reach the UI.
+The migration and Edge Function changes are local only until an authorized operator applies/deploys them. Do not run these commands until the linked target and change window are confirmed. The migration does not revoke legacy backup RPCs; keeping them during rollout avoids breaking the currently deployed legacy page while the new frontend is being deployed. Production logs previously showed `get_system_backups` calls, so the old UI was still active at that check. The database worker row currently reports `ready = false` with no heartbeat, and no local worker process was found. An external worker host cannot be inspected from this repository, so its process-level shutdown is not confirmed.
 
-Native database dumps include Auth password hashes. Treat archives and local work
-directories as sensitive. API keys, OAuth/SMTP secrets, custom database-role
-passwords, external provider settings and hosting secrets are NOT reconstructed by
-the archive. Secret names and setup inventory identify the manual recovery work.
-Only synchronized server records are included; device-only Dexie work is not.
+Use this rollout order after reviewing the linked project and all pending migrations:
 
-## Prerequisites
+1. Add the two custom Edge Function secrets from the local protected env file:
 
-1. Native `psql`, `pg_dump`, `pg_dumpall`, and `pg_restore`, compatible with the source
-   PostgreSQL version, in PATH. Docker is not required by this worker.
-2. A clean, committed ALTRAS checkout and Node supporting `--env-file` and fetch
-   streams (Node 22+). Never archive an unreviewed checkout containing secrets.
-3. An operator database connection authorized to read all backed-up schemas and
-   roles, with verified TLS. The database hostname or pooler username must match the
-   source project reference. A permission failure stops the job; nothing is skipped.
-4. A separate Supabase project with an existing PRIVATE archive bucket and suitable
-   object size limits. Provisioning that project may incur costs; it is not automatic.
-5. A restricted work directory outside the repo, enough disk for dumps, encrypted
-   archives and verification copies, and a 32-byte random key stored separately.
-   Windows operators must set NTFS permissions on that directory; Unix mode bits
-   alone do not establish a Windows ACL. Work files are deliberately retained for
-   recovery and must be securely removed by the owner after verification.
-6. Quiesce application writes and Storage changes for the entire capture. Set
-   `ALTRAS_MAINTENANCE_CONFIRMED` to the source project reference only after the
-   operator has done this. This is an operational attestation, not a maintenance
-   gate enforced by the student app. Pausing Vercel alone is insufficient because
-   existing browser/PWA/API clients may keep sending requests.
+   ```powershell
+   $backupKey = [Convert]::ToBase64String([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+   @("ALTRAS_APPLICATION_BACKUP_KEY=$backupKey", "ALTRAS_ALLOWED_ORIGINS=https://altras.vercel.app") | Set-Content .env.application-backup.local
+   Remove-Variable backupKey
+   npx supabase secrets set --env-file .env.application-backup.local --project-ref YOUR_PROJECT_REF
+   ```
 
-## Setup (not performed automatically)
+   Store a protected copy of the generated key outside the repository before removing the local env file. Never put it in a `VITE_` variable.
 
-Review and apply `20261126080053_admin_system_backups.sql` through the normal
-migration process after approval. No student tables or progression functions change.
-Configure the Edge Function's server secrets: `ALTRAS_ALLOWED_ORIGINS`,
-`ALTRAS_ARCHIVE_URL`, `ALTRAS_ARCHIVE_SERVICE_KEY`, `ALTRAS_ARCHIVE_BUCKET`.
-Its source-project URL and service key come from the Supabase function environment.
+2. Confirm the linked project and pending migrations. `db push` applies every local migration missing from the linked database, so stop if it lists anything beyond the reviewed migration set:
 
-```powershell
-npx supabase db push --linked
-npx supabase functions deploy admin-backups --project-ref YOUR_SOURCE_REF --no-verify-jwt
-```
+   ```powershell
+   npx supabase link --project-ref YOUR_PROJECT_REF
+   npx supabase migration list --linked
+   npx supabase db push --linked --skip-vault --dry-run
+   npx supabase db push --linked --skip-vault
+   ```
 
-The function validates the bearer token with Auth and confirms `is_admin()` itself.
-It never signs links to partial/failed backups or public buckets. Signed links expire
-after 60 seconds. Do not log signed URLs or archive contents. No browser uploads of
-arbitrary SQL/backup files are accepted.
+   The dry-run must show only the reviewed `20261201015753_admin_application_backup_workflow` migration before running the final command.
 
-Copy `.env.backup.example` to `.env.backup.local` on the trusted operator machine.
-Fill actual values, never `VITE_` variables. Supply the configuration inventory JSON:
+3. Deploy the Edge Function with its explicit project and intentional JWT setting:
 
-```json
-{
-  "siteUrl": "https://YOUR_ACTUAL_SITE",
-  "redirectUrls": ["https://YOUR_ACTUAL_SITE/**"],
-  "requiredSecretNames": ["YOUR_ACTUAL_SECRET_NAME"]
-}
-```
+   ```powershell
+   npx supabase functions deploy admin-backups --project-ref YOUR_PROJECT_REF --no-verify-jwt --use-api
+   ```
 
-These must reflect verified deployment settings, not the placeholders above. Keep
-actual secret values in the owner's separate credential store.
+4. Deploy the frontend that calls the function only after the migration and function are live. Confirm its `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` point to the same project.
 
-During the approved maintenance window:
+The env file must contain only `ALTRAS_APPLICATION_BACKUP_KEY` and `ALTRAS_ALLOWED_ORIGINS`; Supabase supplies `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and `SUPABASE_SERVICE_ROLE_KEY` to Edge Functions. The `.env.application-backup.local` filename is ignored by Git. Do not paste secret values into chat, source code, Vite variables, logs, or screenshots. The key must remain stable while any archive encrypted with it needs to be readable. Keep a protected key copy separate from the downloaded backups. `ALTRAS_ALLOWED_ORIGINS` is a comma-separated exact-origin allowlist, for example `https://altras.vercel.app`; add other production origins only when verified.
 
-```powershell
-node --env-file=.env.backup.local scripts/system-backup-worker.mjs worker
-```
+After the new frontend is deployed, verify its backup download and validation-only upload. Then confirm the old frontend is no longer generating legacy RPC traffic and confirm any worker host/scheduler is stopped. Retire legacy permissions in a separate, reviewed migration only after those checks; do not combine that retirement with this additive feature rollout.
 
-The page enables Create backup only while the configured worker heartbeat is fresh.
-For a queued job that already exists, `worker --once` processes at most one job.
-Stop with Ctrl+C; the worker stops advertising readiness. After a crash, history
-remains visible. Request a new capture after re-establishing quiescence; partial
-archives/work directories are never silently deleted or considered usable.
+## Safe verification sequence
 
-There is no automatic retention deletion, scheduled service installation, paid
-project creation, or automatic production recovery in this initial implementation.
-Choose those operational policies before turnover. Archive key loss makes encrypted
-backups unrecoverable. Keys must be backed up separately from their archives.
+1. Apply the migration and deploy the function to an approved non-production project first.
+2. Sign in as an administrator and create a backup; confirm the browser downloads a `.altras` file.
+3. Upload that same file and confirm validation returns categories and no data changes.
+4. Verify a deliberately altered file is rejected.
+5. Confirm a non-admin receives an authorization failure.
+6. Confirm `application_backup_events` records only the operation, archive size, and numeric category counts.
 
-## Restore rehearsal (a real restore into a separate project)
+No hosted migration, function deployment, backup, or restore was performed as part of the code change.
 
-An admin selects a verified backup and requests restore; this changes only job
-metadata. The operator must then provision a compatible isolated Supabase target
-with no accounts or Storage objects. Disable outbound jobs/webhooks/SMTP and keep
-the target inaccessible to students. Review `roles.sql`, extensions, and schema
-compatibility before restoring. Supabase-managed schema ownership can require
-project-owner/support intervention. Native dump/restore compatibility is not assumed.
+## Restore readiness gate
 
-Set the `ALTRAS_RESTORE_*` values for this separate target, then run:
+Do not enable restore until there is a tested flow for a recoverable pre-restore snapshot, enforced maintenance/write quiescence, staged writes with no-overwrite policy, required Auth dependency checks, Storage/database failure recovery, rollback/recovery evidence, and a successful isolated restore drill. The preview currently shows conflicts and missing identities and always reports that restore is unavailable.
 
-```powershell
-node --env-file=.env.backup.local scripts/system-backup-worker.mjs rehearse RESTORE_REQUEST_UUID --confirm TARGET_REF
-```
-
-The command refuses a production target. It authenticates/decrypts the entire archive
-before extraction, validates paths/checksums, checks source/target PostgreSQL major
-version, claims the restore request exclusively, and uses a single-transaction,
-error-stopping database restore. It then restores actual Storage bytes and verifies
-checksums, database record counts and schema version. Storage and database recovery
-are not atomic together: a failed rehearsal target must remain isolated and is
-reported failed, never ready. A clean target may need reprovisioning before retry.
-
-After success, the request returns to Awaiting operator approval with a recorded
-rehearsal note. Production remains unchanged. The operator must additionally test
-login, roles/RLS, private answer keys, CMS publication, student results and downloads.
-Record that manual verification before approving live recovery.
-
-## Production recovery (project-owner controlled)
-
-Production recovery is intentionally not executable by the admin page or rehearsal
-command. After a successful isolated drill, the owner must:
-
-1. Approve the exact source snapshot, target project and maintenance window. Explain
-   that accepted writes after the snapshot will be lost.
-2. Quiesce all writers, create a NEW verified safety backup, and retain independent
-   copies of the current job/audit history. Do not discard unsynced device data.
-3. Use the exact dump and Storage restoration procedure validated in the isolated
-   environment, with Supabase support if managed-schema privileges require it.
-   Do not blindly import `roles.sql` over Supabase-managed roles.
-4. Restore/verify secret configuration and deploy the archived app and Edge version.
-   Existing sessions may need reauthentication. Database restoration rolls the
-   source job registry back as well; reconcile it against the independent safety
-   backup and archived artifacts before reporting recovery completed.
-5. Verify constraints, RLS/permissions, accounts, published lesson versions, attempts,
-   scores/rewards and file checksums. Validate offline-draft reconciliation with
-   existing revision checks; never force old device drafts over recovered records.
-6. Resume access only after verification, and record the outcome in the operator's
-   recovery record. If validation fails, keep access stopped and use the safety
-   backup for recovery; do not merge conflicting learner histories.
-
-This feature is not production-ready until a real isolated recovery drill passes.
-Tests of encryption, authorization and UI cannot establish platform restore
-compatibility. No hosted backup, restore or migration was executed during development.
+The application-data file excludes Auth credentials, schema/RLS/infrastructure configuration, and unsynced student-device data. It is not a complete project disaster-recovery artifact.

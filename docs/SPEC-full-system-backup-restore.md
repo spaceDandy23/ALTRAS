@@ -1,112 +1,34 @@
-# Full-system Backup & Restore
+# ALTRAS Application Data Backup
 
-Status: approved for implementation. Worker hosting/storage remain operator configuration;
-production readiness requires a successful isolated restore drill.
+## Scope
 
-## Objective and approved scope
+`/admin/backups` creates an encrypted, downloadable ALTRAS application-data archive and validates archives selected for import. It is not full-project disaster recovery.
 
-Add `/admin/backups` using the existing admin layout, loading states, buttons,
-confirmation dialogs, and feedback. Students, guests, and researcher-only accounts
-cannot access backup metadata, files, or recovery actions.
+The archive allowlist includes profiles and user settings, lesson progress and attempts, activity and assessment answers/results, lesson versions and private answer keys, assessment configuration, researcher/admin memberships, streak/activity days, active-time segments, Math Word List and public-content drafts/published content, plus files in the supported `public-content-assets` Storage bucket.
 
-The admin can request a backup, inspect history and coverage, download a verified
-encrypted backup, and request a restore. A restore requires a project operator's
-explicit approval and execution outside the browser. Requesting is not restoring.
+It excludes Supabase Auth users/passwords, database schema and migrations, RLS/policies, Edge Function deployments, secrets, infrastructure settings, and unsynced IndexedDB data on student devices. Profile/Auth UUIDs are included as identity references; imports are blocked when those Auth identities do not already exist.
 
-## Coverage
+## Export
 
-- Database schema, functions, RLS, permissions, migrations, Auth records, profiles,
-  role memberships, settings, authored content, published versions, private answer
-  keys, lesson/assessment attempts and answers, progress, rewards, and sync records.
-- Actual Storage object bytes, bucket configuration, object metadata and checksums.
-- Application revision and deployment/configuration inventory for recovery.
-- Auth/service secrets are not exposed in the browser or stored in source control.
-  Restoring configuration requiring secrets remains an operator step.
-- Unsynced Dexie data on students' devices is outside server coverage. The UI must
-  explain this; it must never claim to include that data.
+An administrator-authorized Edge Function obtains one MVCC snapshot of allowlisted public tables, enumerates supported Storage objects, validates references and size limits, encrypts the versioned JSON envelope with AES-256-GCM, writes a metadata-only audit event, and returns the `.altras` file directly to the browser. No persistent worker or separate archive project is required.
 
-A database-only snapshot must be labeled partial. Full backup status is granted
-only after all required components and integrity checks succeed. Supabase's
-managed database backup alone does not include Storage files or Edge deployments.
+The current implementation limits an archive to 20 MiB, each Storage object to 5 MiB, supported Storage data to 12 MiB, and the supported bucket to `public-content-assets`. If another Storage bucket has files, or any size/integrity check fails, export fails instead of silently omitting data.
 
-## Admin workflow
+The encryption key exists only as the server secret `ALTRAS_APPLICATION_BACKUP_KEY`. It must be a stable, securely escrowed, base64-encoded 32-byte key. Losing or changing it without keeping the previous key makes existing archives unreadable. The key is never sent to the browser or logged.
 
-History shows timestamp, requesting admin, status, coverage, size, application/schema
-version, and last verification. States: queued, running, verifying, completed,
-failed. Interrupted work remains visible and recoverable; failures are explicit.
+## Import validation and restore boundary
 
-Creation queues a server job. Duplicate clicks cannot create duplicate work. No
-database dumps, Auth export, or recovery SQL run in a browser or a long HTTP request.
-Downloads require fresh server-side admin authorization and a short-lived link;
-backup assets never become public.
+Upload validation checks encryption/integrity, format version, allowlisted categories and columns, record keys, key uniqueness, known application relationships, Storage paths/types/checksums, current schema compatibility, existing record-key conflicts, and required Auth UUIDs. The UI displays counts and conflicts.
 
-Restore selection shows target project, snapshot date, affected data, and later
-changes that would be lost. Validate manifest/version/checksums before approval.
-An explicit confirmation creates a pending operator request. Production recovery
-requires maintenance mode, a fresh safety backup, write quiescence, and explicit
-operator confirmation of the target. Never merge arbitrary historical records
-into live student progress or rerun reward/scoring logic during restore.
+Destructive restore is intentionally disabled. No records or files are written by import validation. Restore must not be enabled until an isolated integration suite proves a recoverable pre-restore snapshot, enforced application write-maintenance lock, staged relational restore, no-overwrite/newer-record policy, Storage/database failure recovery, transactional rollback or equivalent recovery, audit outcomes, and tests for interrupted operations and missing Auth dependencies. A real isolated restore drill is required.
 
-First validate recovery in an isolated compatible Supabase environment. Verify
-accounts, permissions, private keys, published lessons, learner results and file
-checksums before authorizing production recovery. Test restores must not run
-external jobs or send messages. Reconcile offline drafts on reconnect using the
-existing revision protections; restoring server state cannot rewind device data.
+Historical `system_backup_*` tables and migration `20261126080053_admin_system_backups.sql` remain for history. Migration `20261201015753_admin_application_backup_workflow.sql` revokes the old worker request/claim RPCs without deleting those records.
 
-## Server execution and deployment prerequisites
+## Security and operational validation
 
-Use one operator-controlled backup worker with PostgreSQL backup utilities,
-Storage access, encrypted backup storage separate from the source project, and
-an encryption key stored separately. The worker reports progress to the admin
-job registry. Credentials remain server-side. The chosen hosting/execution target
-must be configured before backup actions are enabled; no simulated success UI.
-
-Create a consistent database snapshot. Quiesce content/Storage mutations across
-the database and file capture window so the manifest describes a recoverable
-set. Provide retry/resume and partial-failure reporting. Log actions and results,
-not credential values, backup contents, or private answers.
-
-No automatic deletion policy or recurring schedule in this initial feature.
-Retention and worker hosting are deployment decisions requiring owner input.
-
-## Implementation boundaries and structure
-
-- `src/features/admin/`: Backup & Restore page, services and focused UI tests.
-- `src/app/App.tsx` and `AdminLayout.tsx`: existing guarded route/navigation.
-- `supabase/migrations/`: new job/audit metadata with admin-only policies and RPCs.
-- `supabase/functions/`: authenticated request/download boundaries where suitable.
-- `scripts/`: trusted operator worker and restore verification commands.
-- `docs/`: operator setup and recovery procedure.
-
-Reuse React/TypeScript, Supabase, existing access checks and semantic theme tokens.
-Use typed status values and explicit error handling. Never change scoring,
-progression, CMS authoring semantics, or the student offline architecture.
-
-## Validation and success criteria
-
-Use Vitest, Testing Library and database integration tests. Verify authorization,
-duplicate requests, history/error states, encrypted download access, partial
-Storage failure, corruption rejection, schema mismatch, interrupted jobs, and
-operator approval enforcement. A real isolated restore drill is required before
-calling the feature production-ready; mocked exports are insufficient.
-
-Commands, with test paths finalized during implementation:
-
-```powershell
-npm test -- src/features/admin/BackupRestorePage.test.tsx src/features/admin/backup-restore.database.test.ts src/features/admin/backup-download.test.ts scripts/system-backup.test.mjs
-npx tsc -p tsconfig.app.json --noEmit
-npx tsc -p tsconfig.node.json --noEmit
-npm run lint
-git diff --check
-```
-
-No production restoration, hosted migration application, account changes, commit,
-or push is authorized by this design review.
-
-## Remaining deployment decision
-
-Choose where the trusted worker runs and where encrypted archives are retained.
-Until those exist, the admin page must clearly show setup required and disable
-backup creation/download rather than pretending a full-system backup is available.
-
-Reference: https://supabase.com/docs/guides/platform/clone-project
+- The Edge Function validates the Supabase JWT and checks current admin access on every action.
+- The service-role key is used only inside the Edge Function.
+- Export/import responses use `Cache-Control: no-store`; archive contents are not logged.
+- Only the authenticated admin receives an archive download.
+- Do not apply a production restore from this feature; it does not currently execute one.
+- Before client use, apply the new migration and deploy the Edge Function with the backup key and allowed origins configured. Then verify an encrypted download and file-validation preview in an approved non-production environment.

@@ -2,6 +2,7 @@ import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { GlobalLessonSyncStatus } from './GlobalLessonSyncStatus';
 import { useAuthStore } from '@/stores/auth.store';
+import { setSyncIdentity } from '@/services/sync-session';
 
 const mocks = vi.hoisted(() => ({ lessons: vi.fn(), assessments: vi.fn() }));
 
@@ -14,16 +15,18 @@ const empty = { attempts: 0, failed: 0, pending: 0, invalid: 0 };
 
 describe('GlobalLessonSyncStatus', () => {
   beforeEach(() => {
+    const userId = '20000000-0000-4000-8000-000000000002';
     useAuthStore.setState({
       status: 'authenticated',
       user: {
-        id: '20000000-0000-4000-8000-000000000002',
+        id: userId,
         normalizedUsername: 'student',
         displayName: 'Student',
         createdAt: 1,
         lastLoginAt: 1,
       },
     });
+    setSyncIdentity(userId);
     mocks.lessons.mockReset();
     mocks.assessments.mockReset().mockResolvedValue(empty);
     Object.defineProperty(navigator, 'onLine', { configurable: true, value: false });
@@ -31,6 +34,7 @@ describe('GlobalLessonSyncStatus', () => {
 
   afterEach(() => {
     cleanup();
+    setSyncIdentity(null);
     vi.useRealTimers();
     Object.defineProperty(navigator, 'onLine', { configurable: true, value: true });
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });

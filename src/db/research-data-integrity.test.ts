@@ -10,7 +10,7 @@ const migration = readFileSync(
 const assessmentConflictFix = readFileSync(
   resolve('supabase/migrations/202609050002_assessment_answer_conflict_fix.sql'),
   'utf8',
-);
+).replace(/\r\n/g, '\n');
 const lessonAttemptService = readFileSync(
   resolve('src/features/lessons/attempts/online-attempt.service.ts'),
   'utf8',

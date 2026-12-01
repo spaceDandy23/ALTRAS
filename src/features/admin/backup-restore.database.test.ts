@@ -1,9 +1,16 @@
 // @vitest-environment node
 import { PGlite } from '@electric-sql/pglite';
 import { readFileSync } from 'node:fs';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
+const tables = [
+  'profiles', 'user_settings', 'lesson_progress', 'lesson_attempts', 'attempt_answers',
+  'assessment_attempts', 'assessment_attempt_answers', 'assessment_questions', 'assessment_catalog',
+  'lesson_definitions', 'lesson_activity_keys', 'lesson_catalog', 'researcher_users', 'admin_users',
+  'student_activity_days', 'lesson_active_time_segments', 'math_word_list_entries', 'public_content_pages',
+];
 let pg: PGlite;
+
 beforeAll(async () => {
   pg = new PGlite();
   await pg.exec(`create role anon; create role authenticated; create role service_role bypassrls;
@@ -14,57 +21,46 @@ beforeAll(async () => {
     insert into auth.users values ('00000000-0000-0000-0000-000000000001');
     select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-000000000001',false);`);
   await pg.exec(readFileSync('supabase/migrations/20261126080053_admin_system_backups.sql', 'utf8'));
+  await pg.exec('set role service_role');
+  await pg.query(`insert into public.system_backup_jobs(kind,request_key,source_ref)
+    values ('backup','00000000-0000-0000-0000-000000000010','legacy-source')`);
+  await pg.exec('reset role');
+  for (const table of tables) {
+    await pg.exec(table === 'profiles'
+      ? 'create table public.profiles(user_id uuid primary key, username text)'
+      : `create table public.${table}(id text primary key)`);
+  }
+  await pg.exec("insert into public.profiles values ('00000000-0000-0000-0000-000000000001','admin')");
+  await pg.exec(readFileSync('supabase/migrations/20261201015753_admin_application_backup_workflow.sql', 'utf8'));
 }, 15000);
+beforeEach(async () => {
+  await pg.exec("reset role; select set_config('test.admin','false',false); select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-000000000001',false)");
+});
 afterAll(async () => { await pg?.close(); });
 
-describe('admin backup boundary', () => {
-  it('denies students/researchers and blocks direct queue writes even for admins', async () => {
-    await pg.exec("set role authenticated; select set_config('test.admin','false',false)");
+describe('legacy backup migration compatibility', () => {
+  it('preserves old backup records and RPC permissions during rollout', async () => {
+    const retained = await pg.query<{ count: number }>('select count(*)::int as count from public.system_backup_jobs');
+    expect(retained.rows[0].count).toBe(1);
+    const permissions = await pg.query<{ client_can_read: boolean; worker_can_claim: boolean }>(
+      "select has_function_privilege('authenticated','public.get_system_backups()','execute') as client_can_read, has_function_privilege('service_role','public.claim_system_restore(uuid,uuid)','execute') as worker_can_claim",
+    );
+    expect(permissions.rows[0]).toEqual({ client_can_read: true, worker_can_claim: true });
+    await pg.exec('set role authenticated');
     await expect(pg.query('select public.get_system_backups()')).rejects.toMatchObject({ code: '42501' });
+    await expect(pg.query("select public.request_system_backup('00000000-0000-0000-0000-000000000020')")).rejects.toMatchObject({ code: '42501' });
+    await expect(pg.query("select public.request_system_restore('00000000-0000-0000-0000-000000000010','00000000-0000-0000-0000-000000000030')")).rejects.toMatchObject({ code: '42501' });
+  });
+
+  it('keeps new app-data snapshots admin-only and separate from Auth records', async () => {
+    await pg.exec("set role authenticated; select set_config('test.admin','false',false)");
+    await expect(pg.query('select public.get_application_backup_snapshot()')).rejects.toMatchObject({ code: '42501' });
     await pg.exec("select set_config('test.admin','true',false)");
-    await expect(pg.exec("insert into public.system_backup_jobs(kind) values('backup')")).rejects.toMatchObject({ code: '42501' });
-    await expect(pg.exec('select * from public.system_backup_jobs')).rejects.toMatchObject({ code: '42501' });
-  });
-  it('requires a live configured worker, coalesces duplicate requests, and records history', async () => {
-    await pg.exec("reset role; select set_config('test.admin','true',false)");
-    await expect(pg.query("select public.request_system_backup('00000000-0000-0000-0000-000000000010')")).rejects.toThrow('Backup worker is not ready');
-    await pg.exec("update public.system_backup_worker set ready=true, heartbeat_at=now(), source_ref='source-project'");
-    await pg.exec('set role authenticated');
-    const first = await pg.query<{ id: string }>("select public.request_system_backup('00000000-0000-0000-0000-000000000010') as id");
-    const duplicate = await pg.query<{ id: string }>("select public.request_system_backup('00000000-0000-0000-0000-000000000011') as id");
-    expect(first.rows[0].id).toBe(duplicate.rows[0].id);
-    const history = await pg.query<{ result: { jobs: { id: string; status: string }[]; ready: boolean } }>('select public.get_system_backups() as result');
-    expect(history.rows[0].result.ready).toBe(true);
-    expect(history.rows[0].result.jobs).toHaveLength(1);
-    await pg.exec("reset role; update public.system_backup_jobs set status='failed', error_message='Interrupted worker' where kind='backup'");
-  });
-  it('never allows restore of an unverified or incomplete backup', async () => {
-    await pg.exec("set role authenticated; select set_config('test.admin','true',false)");
-    await expect(pg.query("select public.request_system_restore('00000000-0000-0000-0000-000000000010','00000000-0000-0000-0000-000000000020')")).rejects.toThrow('verified full backup');
-    await pg.exec('reset role');
-    const audit = await pg.query<{ count: number }>('select count(*)::int as count from public.system_backup_events');
-    expect(audit.rows[0].count).toBeGreaterThan(0);
-  });
-  it('fences duplicate workers, preserves expired jobs, and restricts recovery approval to the operator', async () => {
-    await pg.exec("reset role; update public.system_backup_worker set ready=true,heartbeat_at=now()");
-    await pg.exec("set role authenticated; select set_config('test.admin','true',false)");
-    const created = await pg.query<{ id: string }>("select public.request_system_backup('00000000-0000-0000-0000-000000000030') as id");
-    await expect(pg.query("select public.claim_system_backup('00000000-0000-0000-0000-000000000040')")).rejects.toMatchObject({ code: '42501' });
-    await pg.exec('set role service_role');
-    const claim = await pg.query<{ job: { id: string } }>("select to_jsonb(public.claim_system_backup('00000000-0000-0000-0000-000000000040')) as job");
-    expect(claim.rows[0].job.id).toBe(created.rows[0].id);
-    const second = await pg.query<{ job: { id: string | null } | null }>("select to_jsonb(public.claim_system_backup('00000000-0000-0000-0000-000000000041')) as job");
-    expect(second.rows[0].job?.id).toBeFalsy();
-    await pg.query("update public.system_backup_jobs set lease_at=now()-interval '3 minutes' where id=$1", [created.rows[0].id]);
-    await pg.exec("select public.claim_system_backup('00000000-0000-0000-0000-000000000041')");
-    const expired = await pg.query<{ status: string }>('select status from public.system_backup_jobs where id=$1', [created.rows[0].id]);
-    expect(expired.rows[0].status).toBe('failed');
-    await pg.query("update public.system_backup_jobs set status='completed',coverage='full',verified_at=now() where id=$1", [created.rows[0].id]);
-    await pg.exec('set role authenticated');
-    const restore = await pg.query<{ id: string }>('select public.request_system_restore($1,$2) as id', [created.rows[0].id, '00000000-0000-0000-0000-000000000050']);
-    await expect(pg.query('select public.claim_system_restore($1,$2)', [restore.rows[0].id, '00000000-0000-0000-0000-000000000060'])).rejects.toMatchObject({ code: '42501' });
-    await pg.exec('set role service_role');
-    await pg.query('select public.claim_system_restore($1,$2)', [restore.rows[0].id, '00000000-0000-0000-0000-000000000060']);
-    await expect(pg.query('select public.claim_system_restore($1,$2)', [restore.rows[0].id, '00000000-0000-0000-0000-000000000061'])).rejects.toThrow('Another backup or recovery');
+    const result = await pg.query<{ snapshot: { records: Record<string, unknown[]>; schema: Record<string, string[]> } }>(
+      'select public.get_application_backup_snapshot() as snapshot',
+    );
+    expect(Object.keys(result.rows[0].snapshot.records).sort()).toEqual([...tables].sort());
+    expect(result.rows[0].snapshot.records.profiles).toEqual([{ user_id: '00000000-0000-0000-0000-000000000001', username: 'admin' }]);
+    expect(JSON.stringify(result.rows[0].snapshot)).not.toContain('auth.users');
   });
 });

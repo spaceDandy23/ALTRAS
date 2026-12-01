@@ -7,9 +7,10 @@ const adminStyles = readFileSync(resolve('src/features/admin/lesson-management.c
 const sharedStyles = readFileSync(resolve('src/styles/index.css'), 'utf8');
 
 describe('Admin workspace layout styles', () => {
-  it('spaces backup actions and lets them wrap without overflowing', () => {
-    expect(adminStyles).toMatch(/\.backup-overview \.admin-actions,\s*\.backup-job \.admin-actions\s*\{[^}]*display: flex;[^}]*flex-wrap: wrap;[^}]*gap: 0\.75rem;/);
-    expect(adminStyles).toMatch(/\.backup-job \.admin-actions > \.button\s*\{[^}]*min-width: 0;[^}]*max-width: 100%;[^}]*white-space: normal;/);
+  it('spaces downloadable backup actions and keeps them responsive', () => {
+    expect(adminStyles).toMatch(/\.application-backup \.admin-actions\s*\{[^}]*display: flex;[^}]*flex-wrap: wrap;[^}]*gap: 0\.75rem;/);
+    expect(adminStyles).toMatch(/\.application-backup \.admin-actions > \.button\s*\{[^}]*min-width: 0;[^}]*max-width: 100%;[^}]*white-space: normal;/);
+    expect(adminStyles).toContain('.application-backup__restore-block');
   });
 
   it('uses a responsive sidebar and keeps a compact mobile navigation available', () => {

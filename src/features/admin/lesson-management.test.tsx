@@ -730,6 +730,13 @@ describe('Basic Lesson Management editor and preview', () => {
   });
   it('authors per-lesson assessment instructions and saves them with the draft', async () => {
     const row = item();
+    row.draft.chapters = row.draft.chapters.slice(0, 1).map((chapter) => ({
+      ...chapter,
+      instructionalContent: [],
+      activities: [],
+    }));
+    row.draft.instructionalContent = [];
+    row.draft.activities = [];
     client.rpc.mockImplementation(
       async (name: string, args?: { p_lesson: ManagedLesson['draft'] }) => ({
         error: null,

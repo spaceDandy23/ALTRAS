@@ -3,48 +3,73 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { BackupRestorePage } from './BackupRestorePage';
 import * as service from './backup-restore.service';
 
-vi.mock('./backup-restore.service', () => ({ getBackupHistory: vi.fn(), requestBackup: vi.fn(), requestRestore: vi.fn(), getBackupDownload: vi.fn() }));
-const backup: service.BackupJob = {
-  id: '00000000-0000-0000-0000-000000000001', kind: 'backup', status: 'completed',
-  created_at: '2026-11-26T00:00:00Z', verified_at: '2026-11-26T00:01:00Z', source_ref: 'source-project', target_ref: null,
-  coverage: 'full', size_bytes: 1024, app_revision: 'abc', schema_version: '123', error_message: null, operator_note: null,
-};
-const history = { ready: true, reason: '', sourceRef: 'source-project', jobs: [backup] };
-beforeEach(() => { vi.resetAllMocks(); vi.mocked(service.getBackupHistory).mockResolvedValue(history); });
+vi.mock('./backup-restore.service', () => ({
+  getApplicationBackupHistory: vi.fn(),
+  createApplicationBackup: vi.fn(),
+  validateApplicationBackupFile: vi.fn(),
+}));
 
-describe('Backup & Restore admin page', () => {
-  it('uses the shared loader and disables create while setup is incomplete', async () => {
-    vi.mocked(service.getBackupHistory).mockResolvedValue({ ...history, ready: false, jobs: [] });
+const preview: service.BackupPreview = {
+  formatVersion: 1,
+  createdAt: '2026-11-30T10:00:00.000Z',
+  sourceProjectRef: 'source-project',
+  categories: { accounts: 3, lessons: 2, lessonVersions: 3, assessments: 4, learning: 12, researcherContent: 5 },
+  storageFiles: 2,
+  schemaCompatible: true,
+  conflictCounts: { lesson_attempts: 1 },
+  missingAuthUserCount: 0,
+  excludedAuthCredentials: true,
+  restoreAvailable: false,
+  restoreBlockedReasons: ['Destructive restore is disabled pending a recovery-safe implementation.'],
+};
+beforeEach(() => {
+  vi.resetAllMocks();
+  vi.mocked(service.getApplicationBackupHistory).mockResolvedValue([]);
+  vi.stubGlobal('URL', { ...URL, createObjectURL: vi.fn(() => 'blob:backup'), revokeObjectURL: vi.fn() });
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+});
+
+describe('application backup admin page', () => {
+  it('loads the shared page loader then offers a direct encrypted backup download', async () => {
+    vi.mocked(service.createApplicationBackup).mockResolvedValue(new Blob(['encrypted'], { type: 'application/vnd.altras.application-backup' }));
     render(<BackupRestorePage />);
-    expect(screen.getByRole('status')).toHaveTextContent('Loading backups');
-    expect(await screen.findByRole('button', { name: 'Create backup' })).toBeDisabled();
-    expect(screen.getByText(/Setup required/)).toBeInTheDocument();
-    expect(screen.getByText(/Offline work still on a student/)).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('Loading backup history');
+    const create = await screen.findByRole('button', { name: 'Create Backup' });
+    fireEvent.click(create);
+    expect(await screen.findByText('Encrypted application-data backup download started.')).toBeInTheDocument();
+    expect(service.createApplicationBackup).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(/worker/i)).toBeNull();
   });
-  it('queues one backup for rapid clicks and reports failure without false success', async () => {
-    vi.mocked(service.requestBackup).mockRejectedValue(new Error('Worker is offline.'));
+
+  it('validates an uploaded archive and displays counts, conflicts, and disabled restore safeguards', async () => {
+    vi.mocked(service.validateApplicationBackupFile).mockResolvedValue(preview);
     render(<BackupRestorePage />);
-    const create = await screen.findByRole('button', { name: 'Create backup' });
-    fireEvent.click(create); fireEvent.click(create);
-    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('Worker is offline.'));
-    expect(service.requestBackup).toHaveBeenCalledTimes(1);
-    expect(screen.queryByText(/Backup requested/)).toBeNull();
+    await screen.findByRole('button', { name: 'Create Backup' });
+    const file = new File(['encrypted'], 'altras-backup.altras', { type: 'application/vnd.altras.application-backup' });
+    fireEvent.change(screen.getByLabelText('Upload backup file'), { target: { files: [file] } });
+    expect(await screen.findByRole('heading', { name: 'Backup validation preview' })).toBeInTheDocument();
+    expect(screen.getAllByText('3', { selector: 'dd' })).toHaveLength(2);
+    expect(screen.getByText(/lesson_attempts: 1 existing record ID conflict/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Restore backup' })).toBeDisabled();
+    expect(screen.getByText(/No data has been changed/)).toBeInTheDocument();
   });
-  it('requires confirmation and only requests operator approval, never executes restore', async () => {
-    vi.mocked(service.requestRestore).mockResolvedValue();
+
+  it('does not retain a preview after a corrupt or incompatible archive is rejected', async () => {
+    vi.mocked(service.validateApplicationBackupFile).mockRejectedValue(new Error('Backup encryption check failed. Verify the file and key.'));
     render(<BackupRestorePage />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Request restore' }));
-    expect(service.requestRestore).not.toHaveBeenCalled();
-    expect(screen.getByRole('alertdialog')).toHaveTextContent('Target: source-project');
-    fireEvent.click(screen.getByRole('button', { name: 'Request operator approval' }));
-    await waitFor(() => expect(service.requestRestore).toHaveBeenCalledWith(backup.id, expect.any(String)));
-    expect(await screen.findByText(/No data has changed/)).toBeInTheDocument();
+    await screen.findByRole('button', { name: 'Create Backup' });
+    const file = new File(['not an archive'], 'corrupt.altras');
+    fireEvent.change(screen.getByLabelText('Upload backup file'), { target: { files: [file] } });
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('Backup encryption check failed'));
+    expect(screen.queryByRole('heading', { name: 'Backup validation preview' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Restore backup' })).toBeNull();
   });
-  it('does not offer download or restore for failed or incomplete archives', async () => {
-    vi.mocked(service.getBackupHistory).mockResolvedValue({ ...history, jobs: [{ ...backup, status: 'failed', coverage: 'unverified', verified_at: null, error_message: 'Storage capture failed.' }] });
+
+  it('keeps failure reporting separate from the success state', async () => {
+    vi.mocked(service.createApplicationBackup).mockRejectedValue(new Error('Application snapshot could not be read.'));
     render(<BackupRestorePage />);
-    expect(await screen.findByRole('alert')).toHaveTextContent('Storage capture failed.');
-    expect(screen.queryByRole('button', { name: /Download encrypted/ })).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Request restore' })).toBeNull();
+    fireEvent.click(await screen.findByRole('button', { name: 'Create Backup' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Application snapshot could not be read.');
+    expect(screen.queryByText('Encrypted application-data backup download started.')).toBeNull();
   });
 });
